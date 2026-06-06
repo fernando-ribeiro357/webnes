@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Web NES</title>
+  <style>
+    body {
+      margin: 0;
+      background: black;
+      color: white;
+      font-family: monospace;
+      text-align: center;
+    }
+
+    canvas {
+      border: 1px solid white;
+      display: block;
+      margin: 50px auto 10px auto;
+      image-rendering: pixelated;
+    }
+    #nes{
+      margin-left: auto;
+      margin-right: auto;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="nes" style="width: 800px; height: 600px"></div>
+  <script src="https://unpkg.com/jsnes@2/dist/jsnes.min.js"></script>
+  <script>
+    var browser = new jsnes.Browser({
+      container: document.getElementById("nes"),
+      onError: function (e) {
+        console.error(e);
+      },
+    });
+    jsnes.Browser.loadROMFromURL("%GAME%", function (err, data) {
+      if (err) {
+        console.error(err);
+        return;
+      }
+      browser.loadROM(data);
+    });
+  </script>
+</body>
+
+</html>

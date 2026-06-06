@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>WebNES Emulator</title>
+    <style>
+        body {
+            margin: 0;
+            background: black;
+            color: white;
+            font-family: monospace;
+            text-align: center;
+        }
+
+        canvas {
+            border: 1px solid white;
+            display: block;
+            margin: 50px auto 10px auto;
+            image-rendering: pixelated;
+        }
+
+        /* top margin added */
+        input,
+        select,
+        button {
+            margin: 0 4px;
+        }
+
+        #webnes-ui,
+        #webnes-bottom-ui {
+            position: absolute;
+            left: 0;
+            right: 0;
+            background: rgba(0, 0, 0, 0.85);
+            color: #fff;
+            display: flex;
+            align-items: center;
+            padding: 0 10px;
+            font-family: sans-serif;
+            z-index: 10;
+        }
+
+        #webnes-ui {
+            top: 0;
+            height: 40px;
+            gap: 6px;
+        }
+
+        #webnes-bottom-ui {
+            bottom: 0;
+            height: 36px;
+            gap: 10px;
+        }
+
+        #webnes-ui select,
+        #webnes-ui input,
+        #webnes-ui button {
+            height: 28px;
+        }
+
+        #webnes-bottom-ui input[type="range"],
+        #webnes-bottom-ui input[type="checkbox"] {
+            vertical-align: middle;
+        }
+
+        #controller-overlay {
+            position: absolute;
+            bottom: 50px;
+            right: 20px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px;
+            z-index: 10;
+        }
+
+        .controller-btn {
+            width: 40px;
+            height: 40px;
+            background: rgba(255, 255, 255, 0.2);
+            border: 1px solid white;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-weight: bold;
+            user-select: none;
+        }
+
+        .controller-btn.pressed {
+            background: rgba(255, 255, 255, 0.8);
+            color: black;
+        }
+    </style>
+</head>
+
+<body>
+
+    <!-- Top UI -->
+    <div id="webnes-ui">
+        <input type="file" id="romFile" accept=".nes">
+        <select id="recentROMs"></select>
+        <button id="saveStateBtn">Save State</button>
+        <button id="loadStateBtn">Load State</button>
+        <button id="pauseBtn">Pause</button>
+        <button id="resetBtn">Reset</button>
+        <span id="currentROM">No ROM loaded</span>
+    </div>
+
+    <canvas id="screen" width="256" height="240"></canvas>
+
+    <!-- Bottom UI -->
+    <div id="webnes-bottom-ui">
+        <span id="fps">FPS: 0</span>
+        <span id="cpu">CPU: idle</span>
+        <span id="rom-info">ROM Size: 0 KB</span>
+        <label>Volume: <input type="range" id="volume" min="0" max="100" value="50"></label>
+        <label><input type="checkbox" id="allowOpposite" checked> Allow Opposite Buttons</label>
+    </div>
+
+    <!-- Controller Overlay -->
+    <div id="controller-overlay">
+        <div class="controller-btn" data-btn="BUTTON_A">A</div>
+        <div class="controller-btn" data-btn="BUTTON_B">B</div>
+        <div class="controller-btn" data-btn="BUTTON_SELECT">SEL</div>
+        <div class="controller-btn" data-btn="BUTTON_START">STRT</div>
+        <div class="controller-btn" data-btn="BUTTON_UP">↑</div>
+        <div class="controller-btn" data-btn="BUTTON_DOWN">↓</div>
+        <div class="controller-btn" data-btn="BUTTON_LEFT">←</div>
+        <div class="controller-btn" data-btn="BUTTON_RIGHT">→</div>
+    </div>
+
+    <script src="https://unpkg.com/jsnes/dist/jsnes.min.js"></script>
+    <script>
+        // ----------------- Canvas & Scaling -----------------
+        const canvas = document.getElementById("screen");
+        const ctx = canvas.getContext("2d");
+        const SCALE = 720 / 240;
+        canvas.style.width = 256 * SCALE + "px";
+        canvas.style.height = 240 * SCALE + "px";
+        canvas.style.imageRendering = "pixelated";
+        const imageData = ctx.createImageData(256, 240);
+        let frameBuffer = new Uint32Array(256 * 240);
+
+        // ----------------- NES instance -----------------
+        let nes;
+        let currentROM = null;
+        let currentRegion = 'ntsc';
+        const REGION_FPS = { ntsc: 60.0988, pal: 50.00697, dendy: 50 };
+        let lastFrame = 0, isPaused = false, apuBuffer = [], audioCtx, processor;
+
+        // ----------------- Offline Audio -----------------
+        function startAudio() {
+            if (audioCtx) return;
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            processor = audioCtx.createScriptProcessor(2048, 0, 2);
+            processor.onaudioprocess = e => {
+                const outL = e.outputBuffer.getChannelData(0);
+                const outR = e.outputBuffer.getChannelData(1);
+                for (let i = 0; i < outL.length; i++) {
+                    const s = apuBuffer.shift() || [0, 0];
+                    outL[i] = s[0]; outR[i] = s[1];
+                }
+            };
+            processor.connect(audioCtx.destination);
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+        }
+
+        // ----------------- Frame loop -----------------
+        function frameLoop() {
+            if (!isPaused && nes) {
+                const now = performance.now();
+                const delta = now - lastFrame;
+                const frameTime = 1000 / REGION_FPS[currentRegion];
+                if (delta >= frameTime) { nes.frame(); lastFrame = now - (delta % frameTime); }
+            }
+            requestAnimationFrame(frameLoop);
+        }
+        requestAnimationFrame(frameLoop);
+
+        // ----------------- Controller -----------------
+        const BUTTONS = jsnes.Controller;
+        const keyToBtn = {
+            "KeyF": BUTTONS.BUTTON_A, "KeyD": BUTTONS.BUTTON_B,
+            "ShiftLeft": BUTTONS.BUTTON_SELECT, "Enter": BUTTONS.BUTTON_START,
+            "ArrowUp": BUTTONS.BUTTON_UP, "ArrowDown": BUTTONS.BUTTON_DOWN,
+            "ArrowLeft": BUTTONS.BUTTON_LEFT, "ArrowRight": BUTTONS.BUTTON_RIGHT
+        };
+        const oppositePairs = [
+            [BUTTONS.BUTTON_LEFT, BUTTONS.BUTTON_RIGHT],
+            [BUTTONS.BUTTON_UP, BUTTONS.BUTTON_DOWN]
+        ];
+        let pressedButtons = new Set();
+
+        function canPress(btn) {
+            if (document.getElementById('allowOpposite').checked) return true;
+            for (const [a, b] of oppositePairs) {
+                if (btn === a && pressedButtons.has(b)) return false;
+                if (btn === b && pressedButtons.has(a)) return false;
+            }
+            return true;
+        }
+
+        document.addEventListener("keydown", e => {
+            const btn = keyToBtn[e.code];
+            if (btn !== undefined && nes && !pressedButtons.has(btn) && canPress(btn)) {
+                nes.buttonDown(1, btn);
+                highlightController(btn, true);
+                pressedButtons.add(btn);
+            }
+        });
+        document.addEventListener("keyup", e => {
+            const btn = keyToBtn[e.code];
+            if (btn !== undefined && nes) {
+                nes.buttonUp(1, btn);
+                highlightController(btn, false);
+                pressedButtons.delete(btn);
+            }
+        });
+
+        function highlightController(btn, pressed) {
+            const mapping = {
+                BUTTON_A: 'BUTTON_A', BUTTON_B: 'BUTTON_B', BUTTON_SELECT: 'BUTTON_SELECT', BUTTON_START: 'BUTTON_START',
+                BUTTON_UP: 'BUTTON_UP', BUTTON_DOWN: 'BUTTON_DOWN', BUTTON_LEFT: 'BUTTON_LEFT', BUTTON_RIGHT: 'BUTTON_RIGHT'
+            };
+            const el = document.querySelector(`.controller-btn[data-btn="${mapping[btn]}"]`);
+            if (el) el.classList.toggle('pressed', pressed);
+        }
+        document.querySelectorAll('.controller-btn').forEach(btnEl => {
+            const btn = BUTTONS[btnEl.dataset.btn];
+            btnEl.addEventListener('mousedown', () => { if (canPress(btn)) { nes.buttonDown(1, btn); highlightController(btn, true); pressedButtons.add(btn); } });
+            btnEl.addEventListener('mouseup', () => { nes.buttonUp(1, btn); highlightController(btn, false); pressedButtons.delete(btn); });
+            btnEl.addEventListener('mouseleave', () => { nes.buttonUp(1, btn); highlightController(btn, false); pressedButtons.delete(btn); });
+        });
+
+        // ----------------- ROM Loader -----------------
+        const recentROMs = JSON.parse(localStorage.getItem('recentROMs') || '[]');
+        const recentSelect = document.getElementById('recentROMs');
+        const currentROMSpan = document.getElementById('currentROM');
+        function updateRecentROMs() {
+            recentSelect.innerHTML = '';
+            recentROMs.forEach(name => {
+                const option = document.createElement('option'); option.value = name; option.textContent = name;
+                recentSelect.appendChild(option);
+            });
+        }
+        updateRecentROMs();
+
+        let db;
+        const requestDB = indexedDB.open('WebNES-Saves', 1);
+        requestDB.onupgradeneeded = e => { db = e.target.result; db.createObjectStore('states'); };
+        requestDB.onsuccess = e => { db = e.target.result; };
+
+        function createNESInstance(romBinary) {
+            nes = new jsnes.NES({
+                onFrame: fb => {
+                    for (let i = 0; i < 256 * 240; i++) frameBuffer[i] = 0xFF000000 | fb[i];
+                    imageData.data.set(new Uint8ClampedArray(frameBuffer.buffer));
+                    ctx.putImageData(imageData, 0, 0);
+                },
+                onAudioSample: (l, r) => { apuBuffer.push([l, r]); }
+            });
+            if (romBinary) nes.loadROM(romBinary);
+        }
+
+        function loadROMFromFile(file) {
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = e => {
+                const array = new Uint8Array(e.target.result);
+                let binary = '';
+                for (let i = 0; i < array.length; i++) binary += String.fromCharCode(array[i]);
+                currentROM = binary;
+                createNESInstance(currentROM);
+                lastFrame = performance.now(); requestAnimationFrame(frameLoop);
+                startAudio();
+                currentROMSpan.textContent = file.name;
+                document.getElementById('rom-info').textContent = `ROM Size: ${Math.round(file.size / 1024)} KB`;
+                pressedButtons.clear();
+                document.querySelectorAll('.controller-btn').forEach(el => el.classList.remove('pressed'));
+                if (!recentROMs.includes(file.name)) { recentROMs.unshift(file.name); if (recentROMs.length > 5) recentROMs.pop(); localStorage.setItem('recentROMs', JSON.stringify(recentROMs)); updateRecentROMs(); }
+            };
+            reader.readAsArrayBuffer(file);
+        }
+
+        document.getElementById("romFile").addEventListener('change', e => { loadROMFromFile(e.target.files[0]); });
+        document.body.addEventListener('dragover', e => e.preventDefault());
+        document.body.addEventListener('drop', e => { e.preventDefault(); loadROMFromFile(e.dataTransfer.files[0]); });
+        recentSelect.addEventListener('change', () => { alert('Offline recent ROM load: drag the file instead.'); });
+
+        // ----------------- Save/Load States -----------------
+        document.getElementById('saveStateBtn').addEventListener('click', () => {
+            if (!nes) return;
+            const tx = db.transaction('states', 'readwrite');
+            const store = tx.objectStore('states');
+            store.put(nes.toJSON(), currentROMSpan.textContent);
+            alert('State saved!');
+        });
+        document.getElementById('loadStateBtn').addEventListener('click', () => {
+            if (!nes) return;
+            const tx = db.transaction('states', 'readonly');
+            const store = tx.objectStore('states');
+            const req = store.get(currentROMSpan.textContent);
+            req.onsuccess = () => { if (req.result) { nes.fromJSON(req.result); alert('State loaded!'); } else alert('No saved state for this ROM.'); };
+        });
+
+        // ----------------- Pause / Reset -----------------
+        const pauseBtn = document.getElementById('pauseBtn');
+        pauseBtn.addEventListener('click', () => { isPaused = !isPaused; pauseBtn.textContent = isPaused ? 'Resume' : 'Pause'; });
+        document.getElementById('resetBtn').addEventListener('click', () => {
+            if (currentROM) createNESInstance(currentROM); // safe reset
+            pressedButtons.clear();
+            document.querySelectorAll('.controller-btn').forEach(el => el.classList.remove('pressed'));
+        });
+
+        // ----------------- Volume -----------------
+        document.getElementById('volume').addEventListener('input', e => { /* offline version ignores */ });
+
+        // ----------------- Bottom Stats -----------------
+        const fpsSpan = document.getElementById('fps'), cpuSpan = document.getElementById('cpu');
+        function updateStats() { fpsSpan.textContent = `FPS: ${Math.round(REGION_FPS[currentRegion])}`; cpuSpan.textContent = `CPU: idle`; requestAnimationFrame(updateStats); }
+        updateStats();
+
+    </script>
+</body>
+
+</html>
